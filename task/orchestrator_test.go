@@ -25,6 +25,7 @@ import (
 	"github.com/circleci/runner-init/clients/runner"
 	"github.com/circleci/runner-init/internal/testing/fakerunnerapi"
 	helpers "github.com/circleci/runner-init/task/internal/testing"
+	"github.com/circleci/runner-init/task/usage"
 )
 
 var testOnce sync.Once
@@ -40,6 +41,8 @@ func TestOrchestrator(t *testing.T) {
 	testOnce.Do(func() {
 		// Reduce the process reap timeout to speed up the tests
 		reapTimeout = 500 * time.Millisecond
+		// So the usage uploads don't depend on the host
+		usageCgroupDir = t.TempDir()
 	})
 
 	// Re-parent any child processes to us to simulate the orchestrator being init
@@ -51,6 +54,7 @@ func TestOrchestrator(t *testing.T) {
 		Token:         "testtoken",
 		TaskAgentPath: testPath + " -test.run=TestOrchestrator",
 		Allocation:    "testalloc",
+		EnableUsage:   true,
 	}
 	tests := []struct {
 		name string
@@ -66,10 +70,12 @@ func TestOrchestrator(t *testing.T) {
 		wantTimeout      bool
 		wantTaskUnclaims []fakerunnerapi.TaskUnclaim
 		wantTaskEvents   []fakerunnerapi.TaskEvent
+		wantUsages       int
 		extraChecks      []func(t *testing.T)
 	}{
 		{
-			name: "happy path",
+			name:       "happy path",
+			wantUsages: 1,
 			env: map[string]string{
 				"CIRCLECI_GOAT_CONFIG": "{}",
 			},
@@ -99,8 +105,9 @@ func TestOrchestrator(t *testing.T) {
 			wantError:   "",
 		},
 		{
-			name:   "zombie processes are reaped",
-			config: defaultConfig,
+			name:       "zombie processes are reaped",
+			wantUsages: 1,
+			config:     defaultConfig,
 			env: map[string]string{
 				"SIMULATE_A_ZOMBIE_PROCESS": filepath.ToSlash(filepath.Join(scratchDir, "task.pid")),
 			},
@@ -136,7 +143,8 @@ func TestOrchestrator(t *testing.T) {
 			},
 		},
 		{
-			name: "wait for service containers",
+			name:       "wait for service containers",
+			wantUsages: 1,
 			config: func() Config {
 				readinessFilePath := t.TempDir() + "/ready"
 				go func() {
@@ -169,8 +177,9 @@ func TestOrchestrator(t *testing.T) {
 			},
 		},
 		{
-			name:   "error: task agent encountered fatal error",
-			config: defaultConfig,
+			name:       "error: task agent encountered fatal error",
+			wantUsages: 1,
+			config:     defaultConfig,
 			env: map[string]string{
 				"SIMULATE_FATAL_ERROR": "true",
 			},
@@ -325,6 +334,7 @@ func TestOrchestrator(t *testing.T) {
 
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskUnclaims(), tt.wantTaskUnclaims))
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskEvents(), tt.wantTaskEvents, fakerunnerapi.CmpTaskEvent))
+			assert.Check(t, cmp.Len(runnerAPI.Usages(), tt.wantUsages))
 
 			for _, check := range tt.extraChecks {
 				check(t)
@@ -435,4 +445,110 @@ func pathEnv(t *testing.T) string {
 		return "%PATH%"
 	}
 	return "$PATH"
+}
+
+func TestOrchestrator_uploadUsage(t *testing.T) {
+	primary := runner.Usage{
+		CPU:              []float64{0.25},
+		MemoryBytes:      []uint64{100},
+		NetworkBytesRx:   10,
+		NetworkBytesTx:   20,
+		CPUCount:         1,
+		MemoryLimitBytes: 1024,
+		Scope:            usage.ScopePrimary,
+	}
+	podFile := func(updatedAt time.Time, cpuCount float64) string {
+		return fmt.Sprintf(`{"cpu": [1.5], "memory_bytes": [300], "cpu_count": %v,
+			"memory_limit_bytes": 4096, "updated_at": %q}`, cpuCount, updatedAt.Format(time.RFC3339Nano))
+	}
+	wantPrimary := fakerunnerapi.Usage{
+		CPU:              []float64{0.25},
+		MemoryBytes:      []uint64{100},
+		NetworkBytesRx:   10,
+		NetworkBytesTx:   20,
+		CPUCount:         1,
+		MemoryLimitBytes: 1024,
+		Scope:            "primary",
+		SkipUsageEvent:   true,
+	}
+
+	tests := []struct {
+		name    string
+		primary runner.Usage
+		sidecar bool
+		podFile string
+
+		want fakerunnerapi.Usage
+	}{
+		{
+			name:    "the pod's usage from a fresh file",
+			primary: primary,
+			sidecar: true,
+			podFile: podFile(time.Now(), 2.5),
+			want: fakerunnerapi.Usage{
+				CPU:              []float64{1.5},
+				MemoryBytes:      []uint64{300},
+				NetworkBytesRx:   10,
+				NetworkBytesTx:   20,
+				CPUCount:         2.5,
+				MemoryLimitBytes: 4096,
+				Scope:            "pod",
+				SkipUsageEvent:   true,
+			},
+		},
+		{
+			name:    "the primary's usage from a stale file",
+			primary: primary,
+			sidecar: true,
+			podFile: podFile(time.Now().Add(-time.Hour), 2.5),
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's usage from a file without limits",
+			primary: primary,
+			sidecar: true,
+			podFile: podFile(time.Now(), 0),
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's usage from a missing file",
+			primary: primary,
+			sidecar: true,
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's usage without a sidecar",
+			primary: primary,
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's limits without samples",
+			primary: runner.Usage{CPUCount: 4, Scope: usage.ScopePrimary},
+			want:    fakerunnerapi.Usage{CPUCount: 4, Scope: "primary", SkipUsageEvent: true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testcontext.Background()
+			c := Config{Token: "testtoken"}
+			if tt.sidecar {
+				dir := t.TempDir()
+				c.ReadinessFilePath = filepath.Join(dir, "ready")
+				if tt.podFile != "" {
+					err := os.WriteFile(filepath.Join(dir, usage.PodFile), []byte(tt.podFile), 0o600)
+					assert.NilError(t, err)
+				}
+			}
+			runnerAPI := fakerunnerapi.New(ctx, []fakerunnerapi.Task{{Token: c.Token}})
+			server := httptest.NewServer(runnerAPI)
+			defer server.Close()
+
+			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0)
+			o.stopUsage = func() runner.Usage { return tt.primary }
+
+			o.uploadUsage(ctx)
+
+			assert.Check(t, cmp.DeepEqual(runnerAPI.Usages(), []fakerunnerapi.Usage{tt.want}))
+		})
+	}
 }

@@ -102,6 +102,27 @@ func (c *Client) FailTask(ctx context.Context, timestamp time.Time, allocation, 
 	return c.call(ctx, r)
 }
 
+type Usage struct {
+	CPU              []float64 `json:"cpu"`
+	MemoryBytes      []uint64  `json:"memory_bytes"`
+	NetworkBytesRx   uint64    `json:"network_bytes_rx"`
+	NetworkBytesTx   uint64    `json:"network_bytes_tx"`
+	CPUCount         float64   `json:"cpu_count"`
+	MemoryLimitBytes uint64    `json:"memory_limit_bytes"`
+	Scope            string    `json:"scope"`
+}
+
+func (c *Client) Usage(ctx context.Context, u Usage) error {
+	return c.call(ctx, httpclient.NewRequest("POST", "/api/v2/output/usage",
+		httpclient.Body(struct {
+			Usage
+			// Consumers of output's usage event rate the use against the resource class,
+			// which is a placeholder for a runner
+			SkipUsageEvent bool `json:"skip_usage_event"`
+		}{Usage: u, SkipUsageEvent: true}),
+	))
+}
+
 func (c *Client) call(ctx context.Context, r httpclient.Request) error {
 	err := c.client.Call(ctx, r)
 	if err != nil && !httpclient.IsNoContent(err) {
