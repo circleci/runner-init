@@ -51,6 +51,7 @@ func TestOrchestrator(t *testing.T) {
 		Token:         "testtoken",
 		TaskAgentPath: testPath + " -test.run=TestOrchestrator",
 		Allocation:    "testalloc",
+		EnableUsage:   true,
 	}
 	tests := []struct {
 		name string
@@ -66,10 +67,12 @@ func TestOrchestrator(t *testing.T) {
 		wantTimeout      bool
 		wantTaskUnclaims []fakerunnerapi.TaskUnclaim
 		wantTaskEvents   []fakerunnerapi.TaskEvent
+		wantUsages       int
 		extraChecks      []func(t *testing.T)
 	}{
 		{
-			name: "happy path",
+			name:       "happy path",
+			wantUsages: 1,
 			env: map[string]string{
 				"CIRCLECI_GOAT_CONFIG": "{}",
 			},
@@ -99,8 +102,9 @@ func TestOrchestrator(t *testing.T) {
 			wantError:   "",
 		},
 		{
-			name:   "zombie processes are reaped",
-			config: defaultConfig,
+			name:       "zombie processes are reaped",
+			wantUsages: 1,
+			config:     defaultConfig,
 			env: map[string]string{
 				"SIMULATE_A_ZOMBIE_PROCESS": filepath.ToSlash(filepath.Join(scratchDir, "task.pid")),
 			},
@@ -136,7 +140,8 @@ func TestOrchestrator(t *testing.T) {
 			},
 		},
 		{
-			name: "wait for service containers",
+			name:       "wait for service containers",
+			wantUsages: 1,
 			config: func() Config {
 				readinessFilePath := t.TempDir() + "/ready"
 				go func() {
@@ -169,8 +174,9 @@ func TestOrchestrator(t *testing.T) {
 			},
 		},
 		{
-			name:   "error: task agent encountered fatal error",
-			config: defaultConfig,
+			name:       "error: task agent encountered fatal error",
+			wantUsages: 1,
+			config:     defaultConfig,
 			env: map[string]string{
 				"SIMULATE_FATAL_ERROR": "true",
 			},
@@ -325,6 +331,7 @@ func TestOrchestrator(t *testing.T) {
 
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskUnclaims(), tt.wantTaskUnclaims))
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskEvents(), tt.wantTaskEvents, fakerunnerapi.CmpTaskEvent))
+			assert.Check(t, cmp.Len(runnerAPI.Usages(), tt.wantUsages))
 
 			for _, check := range tt.extraChecks {
 				check(t)

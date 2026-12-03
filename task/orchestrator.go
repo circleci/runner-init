@@ -13,6 +13,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/circleci/runner-init/clients/runner"
+	"github.com/circleci/runner-init/internal/usage"
 	"github.com/circleci/runner-init/task/cmd"
 	"github.com/circleci/runner-init/task/taskerrors"
 )
@@ -27,6 +28,7 @@ type Orchestrator struct {
 	taskAgent  cmd.Command
 	reaper     cmd.Reaper
 	cancelTask context.CancelFunc
+	usage      *usage.Collector
 }
 
 var (
@@ -55,6 +57,7 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 	o.reaper.Enable(ctx)
 
 	defer func() {
+		o.stopUsage(ctx)
 		err = o.shutdown(ctx, err)
 		o11y.End(span, &err)
 	}()
@@ -74,6 +77,17 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 		if err := o.waitForReadiness(ctx); err != nil {
 			return taskerrors.RetryableErrorf("error waiting for service containers to become ready: %w", err)
 		}
+	}
+
+	if o.config.EnableUsage {
+		o.usage = usage.NewCollector(usage.DefaultInterval, func(ctx context.Context, u usage.Usage) error {
+			// An interrupted task leaves its termination grace period to handling its error
+			if parentCtx.Err() != nil {
+				return nil
+			}
+			return o.uploadUsage(ctx, u)
+		}, usage.WithScope("primary"), usage.WithPeakMemory())
+		o.usage.Start(ctx)
 	}
 
 	errCh := make(chan error, 1)
@@ -102,6 +116,24 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 			return err
 		}
 	}
+}
+
+func (o *Orchestrator) stopUsage(ctx context.Context) {
+	if o.usage == nil {
+		return
+	}
+	if err := o.usage.Stop(); err != nil {
+		o11y.LogError(ctx, "error reporting the task's resource usage", err)
+	}
+}
+
+func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err error) {
+	ctx, span := o11y.StartSpan(ctx, "orchestrator: upload-usage")
+	defer o11y.End(span, &err)
+	span.AddField("scope", u.Scope)
+	span.AddField("samples", len(u.CPU))
+
+	return o.runnerClient.Usage(ctx, runner.Usage(u))
 }
 
 func (o *Orchestrator) taskContext(ctx context.Context) context.Context {

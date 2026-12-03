@@ -19,18 +19,28 @@ import (
 )
 
 func TestRunTask(t *testing.T) {
+	runnerAPI := fakerunnerapi.New(testcontext.Background(), []fakerunnerapi.Task{
+		{
+			Token:      "testtoken",
+			Allocation: "testallocation",
+		},
+	})
+	server := httptest.NewServer(runnerAPI)
+	t.Cleanup(server.Close)
+
 	readinessFilePath := filepath.Join(t.TempDir(), "ready")
 	goodConfig := fmt.Sprintf(`
 	{
 		"cmd": [],
 		"enable_unsafe_retries": false,
+		"enable_usage": true,
 		"token": "testtoken",
 		"readiness_file_path": "%v",
 		"task_agent_path": "%v",
-		"runner_api_base_url": "https://runner.circleci.com",
+		"runner_api_base_url": "%v",
 		"allocation": "testallocation",
 		"max_run_time": 60000000000
-	}`, strings.ReplaceAll(readinessFilePath, `\`, `\\`), strings.ReplaceAll(taskAgentBinary, `\`, `\\`))
+	}`, strings.ReplaceAll(readinessFilePath, `\`, `\\`), strings.ReplaceAll(taskAgentBinary, `\`, `\\`), server.URL)
 
 	t.Run("Good run-task", func(t *testing.T) {
 		r := runner.New(
@@ -60,6 +70,14 @@ func TestRunTask(t *testing.T) {
 				assert.NilError(t, res.Stop())
 				t.Fatal(t, "timeout before process stopped")
 			}
+		})
+
+		t.Run("Uploads the primary container's usage", func(t *testing.T) {
+			usages := runnerAPI.Usages()
+			assert.Assert(t, cmp.Len(usages, 1))
+			assert.Check(t, cmp.Equal(usages[0].Scope, "primary"))
+			assert.Check(t, usages[0].CPUCount > 0)
+			assert.Check(t, usages[0].SkipUsageEvent)
 		})
 	})
 
