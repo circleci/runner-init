@@ -1,0 +1,224 @@
+package usage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"time"
+)
+
+const (
+	// DefaultInterval is how often a task's CPU and memory use is sampled
+	DefaultInterval = 15 * time.Second
+
+	// defaultCgroupDir is where a container with its own cgroup namespace, as Docker
+	// gives it by default on cgroup v2, sees its own cgroup
+	defaultCgroupDir = "/sys/fs/cgroup"
+)
+
+// Usage is a task's resource use, and the limits it ran under
+type Usage struct {
+	// CPU is the cores in use in each sample
+	CPU              []float64 `json:"cpu"`
+	MemoryBytes      []uint64  `json:"memory_bytes"`
+	NetworkBytesRx   uint64    `json:"network_bytes_rx"`
+	NetworkBytesTx   uint64    `json:"network_bytes_tx"`
+	CPUCount         float64   `json:"cpu_count"`
+	MemoryLimitBytes uint64    `json:"memory_limit_bytes"`
+	// Scope is what the use covers, such as a container or its host
+	Scope string `json:"scope"`
+}
+
+// sampler returns the cores in use since its last call, and the memory in use
+type sampler func(ctx context.Context) (cores float64, memory uint64, err error)
+
+// Collector samples the CPU and memory use of the container the process runs in, and
+// counts its network bytes, from Start until Stop, and then reports them. The limits are
+// the container's, or the host's where the container has none.
+type Collector struct {
+	interval    time.Duration
+	report      func(context.Context, Usage) error
+	cgroupDir   string
+	scope       string
+	host        bool
+	everySample bool
+	peakMemory  bool
+
+	cancel context.CancelFunc
+	done   chan error
+}
+
+// An Option changes what a Collector samples, or when it reports
+type Option func(*Collector)
+
+// WithCgroup samples the cgroup v2 in dir, such as a pod's, rather than the process's own
+func WithCgroup(dir string) Option {
+	return func(c *Collector) { c.cgroupDir = dir }
+}
+
+// WithScope is the scope of the container's use, rather than container
+func WithScope(scope string) Option {
+	return func(c *Collector) { c.scope = scope }
+}
+
+// WithHost samples the host outside a container, with scope host. Otherwise, outside a
+// container, the report has the host's capacity and no samples.
+func WithHost() Option {
+	return func(c *Collector) { c.host = true }
+}
+
+// WithReportEverySample also reports the use so far once the limits are read and after
+// every sample
+func WithReportEverySample() Option {
+	return func(c *Collector) { c.everySample = true }
+}
+
+// WithPeakMemory takes the container's peak memory for a task's only sample, where the
+// container lives only as long as the task, such as a pod's
+func WithPeakMemory() Option {
+	return func(c *Collector) { c.peakMemory = true }
+}
+
+func NewCollector(interval time.Duration, report func(context.Context, Usage) error, opts ...Option) *Collector {
+	c := &Collector{interval: interval, report: report, cgroupDir: defaultCgroupDir, scope: "container"}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+func (c *Collector) Start(ctx context.Context) {
+	collectCtx, cancel := context.WithCancel(ctx)
+	c.cancel = cancel
+	c.done = make(chan error, 1)
+	go func() {
+		c.done <- c.collect(collectCtx)
+	}()
+}
+
+// Stop stops the collection and waits for its report, and returns any error collecting
+// or reporting
+func (c *Collector) Stop() error {
+	c.cancel()
+	return <-c.done
+}
+
+func (c *Collector) collect(ctx context.Context) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic collecting the resource usage: %v", r)
+		}
+	}()
+
+	u, sample, err := c.newUsage(ctx)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	startRx, startTx, err := networkBytes(ctx)
+	if err != nil {
+		return err
+	}
+	report := func(ctx context.Context) error {
+		rx, tx, err := networkSince(ctx, startRx, startTx)
+		if err != nil {
+			return err
+		}
+		u.NetworkBytesRx, u.NetworkBytesTx = rx, tx
+		return c.report(ctx, u)
+	}
+
+	if c.everySample {
+		if err := report(ctx); err != nil {
+			return err
+		}
+	}
+
+	ticker := time.NewTicker(c.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if sample == nil {
+				continue
+			}
+			cores, memory, err := sample(ctx)
+			if err != nil {
+				return err
+			}
+			u.CPU = append(u.CPU, cores)
+			u.MemoryBytes = append(u.MemoryBytes, memory)
+			if c.everySample {
+				if err := report(ctx); err != nil {
+					return err
+				}
+			}
+
+		case <-ctx.Done():
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if err := c.sampleShortTask(ctx, &u, sample, start); err != nil {
+				return err
+			}
+			return report(ctx)
+		}
+	}
+}
+
+// sampleShortTask samples a task shorter than one interval once, over its whole run. A
+// task under a second has no samples, as one would be noise.
+func (c *Collector) sampleShortTask(ctx context.Context, u *Usage, sample sampler, start time.Time) error {
+	if sample == nil || len(u.CPU) > 0 || time.Since(start) < time.Second {
+		return nil
+	}
+	cores, memory, err := sample(ctx)
+	if err != nil {
+		return err
+	}
+	if c.peakMemory {
+		// The memory in use, where the container has no peak
+		if peak, err := containerPeakMemory(c.cgroupDir); err == nil {
+			memory = peak
+		}
+	}
+	u.CPU = append(u.CPU, cores)
+	u.MemoryBytes = append(u.MemoryBytes, memory)
+	return nil
+}
+
+// newUsage returns the use's limits and scope, and the sampler of what it covers, which
+// is nil outside a container without WithHost
+func (c *Collector) newUsage(ctx context.Context) (Usage, sampler, error) {
+	cpus, memory, err := hostCapacity(ctx)
+	if err != nil {
+		return Usage{}, nil, err
+	}
+	// Empty rather than null, for a task with no samples
+	u := Usage{CPU: []float64{}, MemoryBytes: []uint64{}, CPUCount: cpus, MemoryLimitBytes: memory, Scope: c.scope}
+
+	cpus, memory, err = containerLimits(c.cgroupDir, cpus, memory)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && c.host:
+		u.Scope = "host"
+		sample, err := hostSampler(ctx)
+		return u, sample, err
+	case errors.Is(err, fs.ErrNotExist):
+		return u, nil, nil
+	case err != nil:
+		return u, nil, err
+	}
+	u.CPUCount, u.MemoryLimitBytes = cpus, memory
+	sample, err := containerSampler(c.cgroupDir)
+	return u, sample, err
+}
+
+// networkSince returns the bytes received and sent since startRx and startTx
+func networkSince(ctx context.Context, startRx, startTx uint64) (rx, tx uint64, err error) {
+	rx, tx, err = networkBytes(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	// A counter goes backwards when an interface resets
+	return max(rx, startRx) - startRx, max(tx, startTx) - startTx, nil
+}
