@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -56,6 +57,19 @@ func TestRunTask(t *testing.T) {
 			assert.NilError(t, res.Ready("admin", time.Second*20))
 		})
 
+		sidecar, err := net.Listen("unix", filepath.Join(filepath.Dir(readinessFilePath), "usage.sock"))
+		assert.NilError(t, err)
+		t.Cleanup(func() { _ = sidecar.Close() })
+		go func() {
+			conn, err := sidecar.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte(`{"cpu": [1.5], "memory_bytes": [300], "cpu_count": 2,
+				"memory_limit_bytes": 4096, "scope": "pod"}`))
+			_ = conn.Close()
+		}()
+
 		go func() {
 			f, err := os.Create(readinessFilePath) //nolint:gosec
 			defer func() { assert.NilError(t, f.Close()) }()
@@ -72,11 +86,11 @@ func TestRunTask(t *testing.T) {
 			}
 		})
 
-		t.Run("Uploads the primary container's usage", func(t *testing.T) {
+		t.Run("Uploads the pod's usage", func(t *testing.T) {
 			usages := runnerAPI.Usages()
 			assert.Assert(t, cmp.Len(usages, 1))
-			assert.Check(t, cmp.Equal(usages[0].Scope, "primary"))
-			assert.Check(t, usages[0].CPUCount > 0)
+			assert.Check(t, cmp.Equal(usages[0].Scope, "pod"))
+			assert.Check(t, cmp.Equal(usages[0].CPUCount, 2.0))
 			assert.Check(t, usages[0].SkipUsageEvent)
 		})
 	})

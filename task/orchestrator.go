@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/circleci/ex/o11y"
 	"github.com/fsnotify/fsnotify"
+	"github.com/goccy/go-json"
 
 	"github.com/circleci/runner-init/clients/runner"
 	"github.com/circleci/runner-init/internal/usage"
@@ -35,6 +38,7 @@ var (
 	// These can be overridden in tests
 	reapTimeout             = 2 * time.Second
 	waitForReadinessTimeout = 10 * time.Minute
+	podUsageTimeout         = 3 * time.Second
 )
 
 func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod time.Duration) *Orchestrator {
@@ -127,13 +131,56 @@ func (o *Orchestrator) stopUsage(ctx context.Context) {
 	}
 }
 
+// podUsageSocket is where the logging sidecar answers with the whole pod's usage, as
+// JSON, next to the readiness file
+const podUsageSocket = "usage.sock"
+
+// uploadUsage uploads the whole pod's usage when the logging sidecar has it, and otherwise
+// the primary container's
 func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err error) {
 	ctx, span := o11y.StartSpan(ctx, "orchestrator: upload-usage")
 	defer o11y.End(span, &err)
+
+	if len(o.config.ReadinessFilePath) > 0 {
+		pod, podErr := podUsage(ctx, filepath.Dir(o.config.ReadinessFilePath))
+		switch {
+		case errors.Is(podErr, fs.ErrNotExist):
+			span.AddField("pod_usage", "missing")
+		case podErr != nil:
+			span.AddField("pod_usage", "error")
+			o11y.LogError(ctx, "error getting the pod's resource usage", podErr)
+		case pod.CPUCount == 0:
+			span.AddField("pod_usage", "no_limits")
+		default:
+			span.AddField("pod_usage", "used")
+			u = pod
+		}
+	}
 	span.AddField("scope", u.Scope)
 	span.AddField("samples", len(u.CPU))
 
 	return o.runnerClient.Usage(ctx, runner.Usage(u))
+}
+
+// podUsage asks the logging sidecar for the pod's usage, leaving the rest of the upload's
+// timeout to the upload
+func podUsage(ctx context.Context, dir string) (u usage.Usage, err error) {
+	ctx, cancel := context.WithTimeout(ctx, podUsageTimeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", filepath.Join(dir, podUsageSocket))
+	if err != nil {
+		return u, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return u, err
+	}
+	err = json.NewDecoder(conn).Decode(&u)
+	return u, err
 }
 
 func (o *Orchestrator) taskContext(ctx context.Context) context.Context {
