@@ -168,9 +168,9 @@ func (c *Collector) collect(ctx context.Context) (err error) {
 }
 
 // sampleShortTask samples a task shorter than one interval once, over its whole run. A
-// task under a second has no samples, as one would be noise.
+// task that ends almost at once has no samples, as one would be noise.
 func (c *Collector) sampleShortTask(ctx context.Context, u *Usage, sample sampler, start time.Time) error {
-	if sample == nil || len(u.CPU) > 0 || time.Since(start) < time.Second {
+	if sample == nil || len(u.CPU) > 0 || time.Since(start) < 100*time.Millisecond {
 		return nil
 	}
 	cores, memory, err := sample(ctx)
