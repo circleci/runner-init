@@ -221,6 +221,43 @@ func TestClient_FailTask(t *testing.T) {
 	}
 }
 
+func TestClient_Usage(t *testing.T) {
+	ctx := testcontext.Background()
+	task := fakerunnerapi.Task{Token: "testtoken"}
+	runnerAPI := fakerunnerapi.New(ctx, []fakerunnerapi.Task{task})
+	server := httptest.NewServer(runnerAPI)
+	t.Cleanup(server.Close)
+
+	c := NewClient(ClientConfig{
+		BaseURL:   server.URL,
+		AuthToken: task.Token,
+	})
+
+	err := c.Usage(ctx, Usage{
+		CPU:              []float64{0.5},
+		MemoryBytes:      []uint64{1024},
+		NetworkBytesRx:   10,
+		NetworkBytesTx:   20,
+		CPUCount:         2,
+		MemoryLimitBytes: 4096,
+		Scope:            "pod",
+	})
+	assert.NilError(t, err)
+
+	assert.Check(t, cmp.DeepEqual(runnerAPI.Usages(), []fakerunnerapi.Usage{
+		{
+			CPU:              []float64{0.5},
+			MemoryBytes:      []uint64{1024},
+			NetworkBytesRx:   10,
+			NetworkBytesTx:   20,
+			CPUCount:         2,
+			MemoryLimitBytes: 4096,
+			Scope:            "pod",
+			SkipUsageEvent:   true,
+		},
+	}))
+}
+
 func jsonMustMarshal(t *testing.T, v interface{}) []byte {
 	t.Helper()
 

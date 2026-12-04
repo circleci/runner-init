@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -11,8 +13,10 @@ import (
 
 	"github.com/circleci/ex/o11y"
 	"github.com/fsnotify/fsnotify"
+	"github.com/goccy/go-json"
 
 	"github.com/circleci/runner-init/clients/runner"
+	"github.com/circleci/runner-init/internal/usage"
 	"github.com/circleci/runner-init/task/cmd"
 	"github.com/circleci/runner-init/task/taskerrors"
 )
@@ -27,12 +31,14 @@ type Orchestrator struct {
 	taskAgent  cmd.Command
 	reaper     cmd.Reaper
 	cancelTask context.CancelFunc
+	usage      *usage.Collector
 }
 
 var (
 	// These can be overridden in tests
 	reapTimeout             = 2 * time.Second
 	waitForReadinessTimeout = 10 * time.Minute
+	podUsageTimeout         = 3 * time.Second
 )
 
 func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod time.Duration) *Orchestrator {
@@ -55,6 +61,7 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 	o.reaper.Enable(ctx)
 
 	defer func() {
+		o.stopUsage(ctx)
 		err = o.shutdown(ctx, err)
 		o11y.End(span, &err)
 	}()
@@ -74,6 +81,17 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 		if err := o.waitForReadiness(ctx); err != nil {
 			return taskerrors.RetryableErrorf("error waiting for service containers to become ready: %w", err)
 		}
+	}
+
+	if o.config.EnableUsage {
+		o.usage = usage.NewCollector(usage.DefaultInterval, func(ctx context.Context, u usage.Usage) error {
+			// An interrupted task leaves its termination grace period to handling its error
+			if parentCtx.Err() != nil {
+				return nil
+			}
+			return o.uploadUsage(ctx, u)
+		}, usage.WithScope("primary"), usage.WithPeakMemory())
+		o.usage.Start(ctx)
 	}
 
 	errCh := make(chan error, 1)
@@ -102,6 +120,67 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 			return err
 		}
 	}
+}
+
+func (o *Orchestrator) stopUsage(ctx context.Context) {
+	if o.usage == nil {
+		return
+	}
+	if err := o.usage.Stop(); err != nil {
+		o11y.LogError(ctx, "error reporting the task's resource usage", err)
+	}
+}
+
+// podUsageSocket is where the logging sidecar answers with the whole pod's usage, as
+// JSON, next to the readiness file
+const podUsageSocket = "usage.sock"
+
+// uploadUsage uploads the whole pod's usage when the logging sidecar has it, and otherwise
+// the primary container's
+func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err error) {
+	ctx, span := o11y.StartSpan(ctx, "orchestrator: upload-usage")
+	defer o11y.End(span, &err)
+
+	if len(o.config.ReadinessFilePath) > 0 {
+		pod, podErr := podUsage(ctx, filepath.Dir(o.config.ReadinessFilePath))
+		switch {
+		case errors.Is(podErr, fs.ErrNotExist):
+			span.AddField("pod_usage", "missing")
+		case podErr != nil:
+			span.AddField("pod_usage", "error")
+			o11y.LogError(ctx, "error getting the pod's resource usage", podErr)
+		case pod.CPUCount == 0:
+			span.AddField("pod_usage", "no_limits")
+		default:
+			span.AddField("pod_usage", "used")
+			u = pod
+		}
+	}
+	span.AddField("scope", u.Scope)
+	span.AddField("samples", len(u.CPU))
+
+	return o.runnerClient.Usage(ctx, runner.Usage(u))
+}
+
+// podUsage asks the logging sidecar for the pod's usage, leaving the rest of the upload's
+// timeout to the upload
+func podUsage(ctx context.Context, dir string) (u usage.Usage, err error) {
+	ctx, cancel := context.WithTimeout(ctx, podUsageTimeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", filepath.Join(dir, podUsageSocket))
+	if err != nil {
+		return u, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return u, err
+	}
+	err = json.NewDecoder(conn).Decode(&u)
+	return u, err
 }
 
 func (o *Orchestrator) taskContext(ctx context.Context) context.Context {

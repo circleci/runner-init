@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/circleci/runner-init/clients/runner"
 	"github.com/circleci/runner-init/internal/testing/fakerunnerapi"
+	"github.com/circleci/runner-init/internal/usage"
 	helpers "github.com/circleci/runner-init/task/internal/testing"
 )
 
@@ -51,6 +53,7 @@ func TestOrchestrator(t *testing.T) {
 		Token:         "testtoken",
 		TaskAgentPath: testPath + " -test.run=TestOrchestrator",
 		Allocation:    "testalloc",
+		EnableUsage:   true,
 	}
 	tests := []struct {
 		name string
@@ -66,10 +69,12 @@ func TestOrchestrator(t *testing.T) {
 		wantTimeout      bool
 		wantTaskUnclaims []fakerunnerapi.TaskUnclaim
 		wantTaskEvents   []fakerunnerapi.TaskEvent
+		wantUsages       int
 		extraChecks      []func(t *testing.T)
 	}{
 		{
-			name: "happy path",
+			name:       "happy path",
+			wantUsages: 1,
 			env: map[string]string{
 				"CIRCLECI_GOAT_CONFIG": "{}",
 			},
@@ -99,8 +104,9 @@ func TestOrchestrator(t *testing.T) {
 			wantError:   "",
 		},
 		{
-			name:   "zombie processes are reaped",
-			config: defaultConfig,
+			name:       "zombie processes are reaped",
+			wantUsages: 1,
+			config:     defaultConfig,
 			env: map[string]string{
 				"SIMULATE_A_ZOMBIE_PROCESS": filepath.ToSlash(filepath.Join(scratchDir, "task.pid")),
 			},
@@ -136,7 +142,8 @@ func TestOrchestrator(t *testing.T) {
 			},
 		},
 		{
-			name: "wait for service containers",
+			name:       "wait for service containers",
+			wantUsages: 1,
 			config: func() Config {
 				readinessFilePath := t.TempDir() + "/ready"
 				go func() {
@@ -169,8 +176,9 @@ func TestOrchestrator(t *testing.T) {
 			},
 		},
 		{
-			name:   "error: task agent encountered fatal error",
-			config: defaultConfig,
+			name:       "error: task agent encountered fatal error",
+			wantUsages: 1,
+			config:     defaultConfig,
 			env: map[string]string{
 				"SIMULATE_FATAL_ERROR": "true",
 			},
@@ -325,6 +333,7 @@ func TestOrchestrator(t *testing.T) {
 
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskUnclaims(), tt.wantTaskUnclaims))
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskEvents(), tt.wantTaskEvents, fakerunnerapi.CmpTaskEvent))
+			assert.Check(t, cmp.Len(runnerAPI.Usages(), tt.wantUsages))
 
 			for _, check := range tt.extraChecks {
 				check(t)
@@ -435,4 +444,131 @@ func pathEnv(t *testing.T) string {
 		return "%PATH%"
 	}
 	return "$PATH"
+}
+
+func TestOrchestrator_uploadUsage(t *testing.T) {
+	originalTimeout := podUsageTimeout
+	podUsageTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { podUsageTimeout = originalTimeout })
+
+	primary := usage.Usage{
+		CPU:              []float64{0.25},
+		MemoryBytes:      []uint64{100},
+		NetworkBytesRx:   10,
+		NetworkBytesTx:   20,
+		CPUCount:         1,
+		MemoryLimitBytes: 1024,
+		Scope:            "primary",
+	}
+	wantPrimary := fakerunnerapi.Usage{
+		CPU:              []float64{0.25},
+		MemoryBytes:      []uint64{100},
+		NetworkBytesRx:   10,
+		NetworkBytesTx:   20,
+		CPUCount:         1,
+		MemoryLimitBytes: 1024,
+		Scope:            "primary",
+		SkipUsageEvent:   true,
+	}
+
+	tests := []struct {
+		name    string
+		sidecar bool
+		listen  bool
+		answer  string
+
+		want fakerunnerapi.Usage
+	}{
+		{
+			name:    "the pod's usage from the sidecar",
+			sidecar: true,
+			listen:  true,
+			answer: `{"cpu": [1.5], "memory_bytes": [300], "network_bytes_rx": 30, "network_bytes_tx": 40,
+				"cpu_count": 2.5, "memory_limit_bytes": 4096, "scope": "pod"}`,
+			want: fakerunnerapi.Usage{
+				CPU:              []float64{1.5},
+				MemoryBytes:      []uint64{300},
+				NetworkBytesRx:   30,
+				NetworkBytesTx:   40,
+				CPUCount:         2.5,
+				MemoryLimitBytes: 4096,
+				Scope:            "pod",
+				SkipUsageEvent:   true,
+			},
+		},
+		{
+			name:    "the primary's usage from a malformed answer",
+			sidecar: true,
+			listen:  true,
+			answer:  "{",
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's usage from an answer without limits",
+			sidecar: true,
+			listen:  true,
+			answer:  `{"cpu": [1.5], "memory_bytes": [300], "scope": "pod"}`,
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's usage when the sidecar doesn't answer",
+			sidecar: true,
+			listen:  true,
+			want:    wantPrimary,
+		},
+		{
+			name:    "the primary's usage without the socket",
+			sidecar: true,
+			want:    wantPrimary,
+		},
+		{
+			name: "the primary's usage without a sidecar",
+			want: wantPrimary,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testcontext.Background()
+			c := Config{Token: "testtoken"}
+			if tt.sidecar {
+				// A short path, as a Unix socket's is limited to 104 bytes on macOS
+				dir, err := os.MkdirTemp("", "pod")
+				assert.NilError(t, err)
+				t.Cleanup(func() { _ = os.RemoveAll(dir) })
+				c.ReadinessFilePath = filepath.Join(dir, "ready")
+				if tt.listen {
+					serveUsage(t, filepath.Join(dir, podUsageSocket), tt.answer)
+				}
+			}
+			runnerAPI := fakerunnerapi.New(ctx, []fakerunnerapi.Task{{Token: c.Token}})
+			server := httptest.NewServer(runnerAPI)
+			t.Cleanup(server.Close)
+			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0)
+
+			err := o.uploadUsage(ctx, primary)
+			assert.NilError(t, err)
+			assert.Check(t, cmp.DeepEqual(runnerAPI.Usages(), []fakerunnerapi.Usage{tt.want}))
+		})
+	}
+}
+
+// serveUsage answers the first connection to the socket at path, as the logging sidecar
+// does. Without an answer, it holds the connection open until the test ends.
+func serveUsage(t *testing.T, path, answer string) {
+	t.Helper()
+	l, err := net.Listen("unix", path)
+	assert.NilError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		_, _ = conn.Write([]byte(answer))
+		if answer == "" {
+			<-t.Context().Done()
+		}
+		_ = conn.Close()
+	}()
 }

@@ -116,12 +116,13 @@ func (c *Collector) collect(ctx context.Context) (err error) {
 		return err
 	}
 	start := time.Now()
-	startRx, startTx, err := networkBytes(ctx)
+	onHost := u.Scope == "host"
+	startRx, startTx, err := networkBytes(ctx, onHost)
 	if err != nil {
 		return err
 	}
 	report := func(ctx context.Context) error {
-		rx, tx, err := networkSince(ctx, startRx, startTx)
+		rx, tx, err := networkSince(ctx, onHost, startRx, startTx)
 		if err != nil {
 			return err
 		}
@@ -167,9 +168,9 @@ func (c *Collector) collect(ctx context.Context) (err error) {
 }
 
 // sampleShortTask samples a task shorter than one interval once, over its whole run. A
-// task under a second has no samples, as one would be noise.
+// task that ends almost at once has no samples, as one would be noise.
 func (c *Collector) sampleShortTask(ctx context.Context, u *Usage, sample sampler, start time.Time) error {
-	if sample == nil || len(u.CPU) > 0 || time.Since(start) < time.Second {
+	if sample == nil || len(u.CPU) > 0 || time.Since(start) < 100*time.Millisecond {
 		return nil
 	}
 	cores, memory, err := sample(ctx)
@@ -214,8 +215,8 @@ func (c *Collector) newUsage(ctx context.Context) (Usage, sampler, error) {
 }
 
 // networkSince returns the bytes received and sent since startRx and startTx
-func networkSince(ctx context.Context, startRx, startTx uint64) (rx, tx uint64, err error) {
-	rx, tx, err = networkBytes(ctx)
+func networkSince(ctx context.Context, onHost bool, startRx, startTx uint64) (rx, tx uint64, err error) {
+	rx, tx, err = networkBytes(ctx, onHost)
 	if err != nil {
 		return 0, 0, err
 	}
