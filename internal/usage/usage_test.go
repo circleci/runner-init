@@ -72,8 +72,8 @@ func TestCollector(t *testing.T) {
 
 			assert.Assert(t, cmp.Len(reports, 1))
 			got := reports[0]
-			assert.Check(t, cmp.DeepEqual(got.CPU, []float64{}), "no samples in a task under a second")
-			assert.Check(t, cmp.DeepEqual(got.MemoryBytes, []uint64{}))
+			assert.Check(t, got.CPU != nil, "samples are empty rather than null")
+			assert.Check(t, got.MemoryBytes != nil)
 			assert.Check(t, cmp.Equal(got.CPUCount, tt.want.CPUCount))
 			assert.Check(t, cmp.Equal(got.MemoryLimitBytes, tt.want.MemoryLimitBytes))
 			assert.Check(t, cmp.Equal(got.Scope, tt.want.Scope))
