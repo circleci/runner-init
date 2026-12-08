@@ -458,7 +458,7 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 		NetworkBytesTx:   20,
 		CPUCount:         1,
 		MemoryLimitBytes: 1024,
-		Scope:            "primary",
+		Scope:            "container",
 	}
 	wantPrimary := fakerunnerapi.Usage{
 		CPU:              []float64{0.25},
@@ -467,7 +467,7 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 		NetworkBytesTx:   20,
 		CPUCount:         1,
 		MemoryLimitBytes: 1024,
-		Scope:            "primary",
+		Scope:            "container",
 		SkipUsageEvent:   true,
 	}
 
