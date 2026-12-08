@@ -90,7 +90,7 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 				return nil
 			}
 			return o.uploadUsage(ctx, u)
-		}, usage.WithScope("primary"), usage.WithPeakMemory())
+		}, usage.WithPeakMemory())
 		o.usage.Start(ctx)
 	}
 
