@@ -41,6 +41,16 @@ func TestCollector(t *testing.T) {
 			want: Usage{CPUCount: hostCPUs, MemoryLimitBytes: hostMemory, Scope: "host"},
 		},
 		{
+			name: "the host's capacity under a memory limit",
+			opts: []Option{WithMemoryLimit(268435456)},
+			want: Usage{CPUCount: hostCPUs, MemoryLimitBytes: 268435456, Scope: "container"},
+		},
+		{
+			name: "the host's capacity with a zero memory limit",
+			opts: []Option{WithMemoryLimit(0)},
+			want: Usage{CPUCount: hostCPUs, MemoryLimitBytes: hostMemory, Scope: "container"},
+		},
+		{
 			name:        "the container's in one",
 			cgroupFiles: cgroupFiles,
 			opts:        []Option{WithHost()},
@@ -51,6 +61,12 @@ func TestCollector(t *testing.T) {
 			cgroupFiles: cgroupFiles,
 			opts:        []Option{WithScope("pod")},
 			want:        Usage{CPUCount: 0.5, MemoryLimitBytes: 1073741824, Scope: "pod"},
+		},
+		{
+			name:        "the container's under a memory limit",
+			cgroupFiles: cgroupFiles,
+			opts:        []Option{WithMemoryLimit(268435456)},
+			want:        Usage{CPUCount: 0.5, MemoryLimitBytes: 268435456, Scope: "container"},
 		},
 	}
 	for _, tt := range tests {

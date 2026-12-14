@@ -44,6 +44,7 @@ type Collector struct {
 	host        bool
 	everySample bool
 	peakMemory  bool
+	memoryLimit uint64
 
 	cancel context.CancelFunc
 	done   chan error
@@ -78,6 +79,12 @@ func WithReportEverySample() Option {
 // container lives only as long as the task, such as a pod's
 func WithPeakMemory() Option {
 	return func(c *Collector) { c.peakMemory = true }
+}
+
+// WithMemoryLimit caps the memory limit at memory, for a limit the container can't see in
+// its cgroup. Zero leaves the limit as it is.
+func WithMemoryLimit(memory uint64) Option {
+	return func(c *Collector) { c.memoryLimit = memory }
 }
 
 func NewCollector(interval time.Duration, report func(context.Context, Usage) error, opts ...Option) *Collector {
@@ -194,6 +201,9 @@ func (c *Collector) newUsage(ctx context.Context) (Usage, sampler, error) {
 	cpus, memory, err := hostCapacity(ctx)
 	if err != nil {
 		return Usage{}, nil, err
+	}
+	if c.memoryLimit > 0 {
+		memory = min(memory, c.memoryLimit)
 	}
 	// Empty rather than null, for a task with no samples
 	u := Usage{CPU: []float64{}, MemoryBytes: []uint64{}, CPUCount: cpus, MemoryLimitBytes: memory, Scope: c.scope}
