@@ -516,6 +516,13 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 			want:    wantPrimary,
 		},
 		{
+			name:    "the primary's usage from an answer behind it",
+			sidecar: true,
+			listen:  true,
+			answer:  `{"cpu": [], "memory_bytes": [], "cpu_count": 2.5, "memory_limit_bytes": 4096, "scope": "pod"}`,
+			want:    wantPrimary,
+		},
+		{
 			name:    "the primary's usage when the sidecar doesn't answer",
 			sidecar: true,
 			listen:  true,
@@ -550,15 +557,15 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 			t.Cleanup(server.Close)
 			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0, 0)
 
-			err := o.uploadUsage(ctx, primary)
+			err := o.uploadUsage(ctx, "orchestrator: upload-usage", primary)
 			assert.NilError(t, err)
 			assert.Check(t, cmp.DeepEqual(runnerAPI.Usages(), []fakerunnerapi.Usage{tt.want}))
 		})
 	}
 }
 
-// serveUsage answers the first connection to the socket at path, as the logging sidecar
-// does. Without an answer, it holds the connection open until the test ends.
+// serveUsage answers the first connection to the socket at path with answer. Without an
+// answer, it holds the connection open until the test ends.
 func serveUsage(t *testing.T, path, answer string) {
 	t.Helper()
 	l, err := net.Listen("unix", path)
