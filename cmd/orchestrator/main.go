@@ -49,6 +49,7 @@ type overrideCmd struct {
 type runTaskCmd struct {
 	TerminationGracePeriod time.Duration `default:"10s" help:"How long the agent will wait for the task to complete if interrupted."`
 	HealthCheckAddr        string        `default:":7623" help:"Address for the health check API to listen on."`
+	MemoryLimit            uint64        `help:"The primary container's memory limit in bytes, to report with its usage."`
 
 	// Task environment configuration should be injected through a Kubernetes Secret
 	Config task.Config `required:"" hidden:"-"`
@@ -137,7 +138,7 @@ func runSetup(ctx context.Context, cli cli, version string, sys *system.System) 
 		},
 	})
 
-	o := task.NewOrchestrator(c.Config, r, c.TerminationGracePeriod)
+	o := task.NewOrchestrator(c.Config, r, c.TerminationGracePeriod, c.MemoryLimit)
 
 	sys.AddHealthCheck(o)
 

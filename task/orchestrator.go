@@ -25,6 +25,7 @@ type Orchestrator struct {
 	config       Config
 	runnerClient *runner.Client
 	gracePeriod  time.Duration
+	memoryLimit  uint64
 
 	ready      atomic.Bool
 	entrypoint cmd.Command
@@ -41,7 +42,11 @@ var (
 	podUsageTimeout         = 3 * time.Second
 )
 
-func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod time.Duration) *Orchestrator {
+// NewOrchestrator returns the task's orchestrator. A memoryLimit other than zero caps the
+// memory limit of the primary container's usage.
+func NewOrchestrator(
+	config Config, runnerClient *runner.Client, gracePeriod time.Duration, memoryLimit uint64,
+) *Orchestrator {
 	if runnerClient == nil {
 		panic("runner API client is unset")
 	}
@@ -50,6 +55,7 @@ func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod tim
 		config:       config,
 		runnerClient: runnerClient,
 		gracePeriod:  gracePeriod,
+		memoryLimit:  memoryLimit,
 		reaper:       cmd.NewReaper(reapTimeout),
 	}
 }
@@ -90,7 +96,7 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 				return nil
 			}
 			return o.uploadUsage(ctx, u)
-		}, usage.WithPeakMemory())
+		}, usage.WithPeakMemory(), usage.WithMemoryLimit(o.memoryLimit))
 		o.usage.Start(ctx)
 	}
 

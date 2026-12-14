@@ -10,6 +10,7 @@ By following these guidelines, we can easily determine which changes should be i
 
 ## Edge
 
+- [#391](https://github.com/circleci/runner-init/pull/391) Cap the memory limit of the primary container's usage at `CIRCLECI_GOAT_MEMORY_LIMIT`, when it's set.
 - [#386](https://github.com/circleci/runner-init/pull/386) Report the primary container's usage with the scope `container`, rather than `primary`.
 - [#384](https://github.com/circleci/runner-init/pull/384) Upload the task's CPU, memory and network usage, with its limits, when the task ends and `enable_usage` is set.
 - [#383](https://github.com/circleci/runner-init/pull/383) [INTERNAL] Copy the container agent's `usage` package into `internal/usage`. Its `Collector` samples a container's CPU and memory use and limits.
