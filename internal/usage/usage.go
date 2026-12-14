@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -15,6 +17,24 @@ const (
 	// defaultCgroupDir is where a container with its own cgroup namespace, as Docker
 	// gives it by default on cgroup v2, sees its own cgroup
 	defaultCgroupDir = "/sys/fs/cgroup"
+
+	// earlyCheckInterval is how often a task's memory is checked for an early report,
+	// more often than it's sampled, to catch a quick climb
+	earlyCheckInterval = time.Second
+
+	// earlyReportCooldown is the least time between early reports
+	earlyReportCooldown = 5 * time.Minute
+
+	// earlyReportTimeout is the most time an early report holds up the sampling
+	earlyReportTimeout = 10 * time.Second
+
+	// nearMemoryLimit is the share of its memory limit a task uses when it may soon run
+	// out of memory
+	nearMemoryLimit = 0.9
+
+	// memoryStalled is the percentage of the last 10 seconds that some of a task's
+	// processes stalled waiting for memory when it may soon run out of memory
+	memoryStalled = 10
 )
 
 // Usage is a task's resource use, and the limits it ran under
@@ -45,6 +65,7 @@ type Collector struct {
 	everySample bool
 	peakMemory  bool
 	memoryLimit uint64
+	early       func(context.Context, Usage) error
 
 	cancel context.CancelFunc
 	done   chan error
@@ -87,6 +108,14 @@ func WithMemoryLimit(memory uint64) Option {
 	return func(c *Collector) { c.memoryLimit = memory }
 }
 
+// WithEarlyReport also calls report with the use so far when the task may soon run out of
+// memory, so a task killed for it still has its use. It checks the container's memory
+// every earlyCheckInterval from the first sample, with at least earlyReportCooldown
+// between reports, and its error doesn't stop the collection.
+func WithEarlyReport(report func(context.Context, Usage) error) Option {
+	return func(c *Collector) { c.early = report }
+}
+
 func NewCollector(interval time.Duration, report func(context.Context, Usage) error, opts ...Option) *Collector {
 	c := &Collector{interval: interval, report: report, cgroupDir: defaultCgroupDir, scope: "container"}
 	for _, opt := range opts {
@@ -111,6 +140,7 @@ func (c *Collector) Stop() error {
 	return <-c.done
 }
 
+//nolint:gocyclo // a sampling loop, with its reports
 func (c *Collector) collect(ctx context.Context) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -128,25 +158,41 @@ func (c *Collector) collect(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	report := func(ctx context.Context) error {
+	report := func(ctx context.Context, send func(context.Context, Usage) error) error {
 		rx, tx, err := networkSince(ctx, onHost, startRx, startTx)
 		if err != nil {
 			return err
 		}
 		u.NetworkBytesRx, u.NetworkBytesTx = rx, tx
-		return c.report(ctx, u)
+		return send(ctx, u)
 	}
+	var earlyAt time.Time
 
 	if c.everySample {
-		if err := report(ctx); err != nil {
+		if err := report(ctx, c.report); err != nil {
 			return err
 		}
 	}
 
 	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
+	var check <-chan time.Time
+	if c.early != nil {
+		checker := time.NewTicker(earlyCheckInterval)
+		defer checker.Stop()
+		check = checker.C
+	}
 	for {
 		select {
+		case <-check:
+			if len(u.MemoryBytes) > 0 && time.Since(earlyAt) >= earlyReportCooldown && c.nearOOM(u.MemoryLimitBytes) {
+				// The report at Stop still follows
+				earlyCtx, cancel := context.WithTimeout(ctx, earlyReportTimeout)
+				_ = report(earlyCtx, c.early)
+				cancel()
+				earlyAt = time.Now()
+			}
+
 		case <-ticker.C:
 			if sample == nil {
 				continue
@@ -158,7 +204,7 @@ func (c *Collector) collect(ctx context.Context) (err error) {
 			u.CPU = append(u.CPU, cores)
 			u.MemoryBytes = append(u.MemoryBytes, memory)
 			if c.everySample {
-				if err := report(ctx); err != nil {
+				if err := report(ctx, c.report); err != nil {
 					return err
 				}
 			}
@@ -169,7 +215,7 @@ func (c *Collector) collect(ctx context.Context) (err error) {
 			if err := c.sampleShortTask(ctx, &u, sample, start); err != nil {
 				return err
 			}
-			return report(ctx)
+			return report(ctx, c.report)
 		}
 	}
 }
@@ -232,4 +278,25 @@ func networkSince(ctx context.Context, onHost bool, startRx, startTx uint64) (rx
 	}
 	// A counter goes backwards when an interface resets
 	return max(rx, startRx) - startRx, max(tx, startTx) - startTx, nil
+}
+
+// nearOOM reports whether the task may soon run out of memory, as its memory in use
+// nears its limit, or its pressure stall information says some of its processes stall
+// waiting for memory. Windows, macOS and some Linux kernels have no pressure stall
+// information.
+func (c *Collector) nearOOM(limit uint64) bool {
+	memory, err := containerMemory(c.cgroupDir)
+	if err == nil && float64(memory) >= nearMemoryLimit*float64(limit) {
+		return true
+	}
+	pressure := filepath.Join(c.cgroupDir, "memory.pressure")
+	content, err := os.ReadFile(pressure) //#nosec:G304 // a cgroup's own file
+	if err != nil {
+		return false
+	}
+	var stalled float64
+	if _, err := fmt.Sscanf(string(content), "some avg10=%f", &stalled); err != nil {
+		return false
+	}
+	return stalled >= memoryStalled
 }
