@@ -10,6 +10,7 @@ By following these guidelines, we can easily determine which changes should be i
 
 ## Edge
 
+- [#391](https://github.com/circleci/runner-init/pull/391) Upload the task's usage early when it may soon run out of memory, so a task killed for it still has its usage. A check every second compares its memory in use with its limit, and reads its memory pressure, and early uploads are at least 5 minutes apart.
 - [#391](https://github.com/circleci/runner-init/pull/391) Report the task's usage with the memory limit from `CIRCLECI_GOAT_MEMORY_LIMIT`, which container-agent sets to the task container's limit, or to its node's allocatable memory when it has none.
 - [#386](https://github.com/circleci/runner-init/pull/386) Report the primary container's usage with the scope `container`, rather than `primary`.
 - [#384](https://github.com/circleci/runner-init/pull/384) Upload the task's CPU, memory and network usage, with its limits, when the task ends and `enable_usage` is set.
