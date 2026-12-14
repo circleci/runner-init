@@ -210,6 +210,87 @@ func TestCollector_reportEverySample(t *testing.T) {
 	assert.Check(t, len(reports[len(reports)-1].CPU) > 0)
 }
 
+func TestCollector_earlyReport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a Windows container's use comes from its job object")
+	}
+	cgroupFiles := map[string]string{
+		"cpu.max":        "max 100000",
+		"memory.max":     "1000000000",
+		"cpu.stat":       "usage_usec 1000000\n",
+		"memory.current": "300000000\n",
+		"memory.stat":    "inactive_file 0\n",
+	}
+
+	tests := []struct {
+		name   string
+		files  map[string]string
+		runFor time.Duration
+
+		wantEarly int
+	}{
+		{
+			name:      "near the memory limit",
+			files:     map[string]string{"memory.current": "950000000\n"},
+			runFor:    time.Minute,
+			wantEarly: 1,
+		},
+		{
+			name:      "near the memory limit past the cooldown",
+			files:     map[string]string{"memory.current": "950000000\n"},
+			runFor:    6 * time.Minute,
+			wantEarly: 2,
+		},
+		{
+			name: "stalled waiting for memory",
+			files: map[string]string{
+				"memory.pressure": "some avg10=25.00 avg60=5.00 avg300=1.00 total=4000000\n" +
+					"full avg10=2.00 avg60=0.50 avg300=0.10 total=400000\n",
+			},
+			runFor:    time.Minute,
+			wantEarly: 1,
+		},
+		{
+			name: "neither",
+			files: map[string]string{
+				"memory.pressure": "some avg10=5.00 avg60=1.00 avg300=0.20 total=900000\n" +
+					"full avg10=0.50 avg60=0.10 avg300=0.00 total=90000\n",
+			},
+			runFor: time.Minute,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				dir := t.TempDir()
+				writeFiles(t, dir, cgroupFiles)
+				writeFiles(t, dir, tt.files)
+				var reports, early []Usage
+				c := NewCollector(DefaultInterval, func(_ context.Context, u Usage) error {
+					reports = append(reports, u)
+					return nil
+				}, WithCgroup(dir), WithEarlyReport(func(_ context.Context, u Usage) error {
+					early = append(early, u)
+					return nil
+				}))
+
+				c.Start(t.Context())
+				// Past the last sample, so it's taken before Stop
+				time.Sleep(tt.runFor + time.Second)
+				err := c.Stop()
+				assert.NilError(t, err)
+
+				assert.Assert(t, cmp.Len(early, tt.wantEarly))
+				if tt.wantEarly > 0 {
+					assert.Check(t, cmp.Len(early[0].MemoryBytes, 1), "an early report from the first sample")
+				}
+				assert.Assert(t, cmp.Len(reports, 1))
+				assert.Check(t, cmp.Len(reports[0].MemoryBytes, int(tt.runFor/DefaultInterval)))
+			})
+		})
+	}
+}
+
 func busy(d time.Duration) {
 	for deadline := time.Now().Add(d); time.Now().Before(deadline); {
 		runtime.Gosched()
