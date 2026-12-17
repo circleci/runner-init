@@ -94,12 +94,25 @@ func jobSampler(job windows.Handle) (sampler, error) {
 		cores := float64(usage-lastUsage) / float64(now.Sub(lastAt))
 		lastUsage, lastAt = usage, now
 
-		var memory jobMemoryUsage
-		if err := queryJob(job, jobObjectMemoryUsageInformation, &memory); err != nil {
+		memory, err := jobMemory(job)
+		if err != nil {
 			return 0, 0, err
 		}
-		return cores, memory.JobMemory, nil
+		return cores, memory, nil
 	}, nil
+}
+
+// containerMemory returns the Windows container's committed memory, and dir is unused
+func containerMemory(string) (uint64, error) {
+	return jobMemory(0)
+}
+
+func jobMemory(job windows.Handle) (uint64, error) {
+	var memory jobMemoryUsage
+	if err := queryJob(job, jobObjectMemoryUsageInformation, &memory); err != nil {
+		return 0, err
+	}
+	return memory.JobMemory, nil
 }
 
 // containerPeakMemory returns the Windows container's peak committed memory

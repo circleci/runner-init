@@ -44,12 +44,21 @@ func hostSampler(ctx context.Context) (sampler, error) {
 		for _, p := range percents {
 			cores += p / 100
 		}
-		vm, err := mem.VirtualMemoryWithContext(ctx)
+		memory, err := hostMemory(ctx)
 		if err != nil {
 			return 0, 0, err
 		}
-		return cores, vm.Used, nil
+		return cores, memory, nil
 	}, nil
+}
+
+// hostMemory returns the host's memory in use
+func hostMemory(ctx context.Context) (uint64, error) {
+	vm, err := mem.VirtualMemoryWithContext(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return vm.Used, nil
 }
 
 // networkBytes adds up the bytes received and sent on the network interfaces that count

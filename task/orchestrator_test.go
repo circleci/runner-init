@@ -322,7 +322,9 @@ func TestOrchestrator(t *testing.T) {
 				AuthToken: c.Token,
 			})
 
-			o := NewOrchestrator(tt.config, r, tt.gracePeriod)
+			// Far below any host's or container's memory, so it's the limit
+			const memoryLimit = 1 << 20
+			o := NewOrchestrator(tt.config, r, tt.gracePeriod, memoryLimit)
 			err := o.Run(ctx)
 
 			if tt.wantError != "" {
@@ -334,6 +336,9 @@ func TestOrchestrator(t *testing.T) {
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskUnclaims(), tt.wantTaskUnclaims))
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskEvents(), tt.wantTaskEvents, fakerunnerapi.CmpTaskEvent))
 			assert.Check(t, cmp.Len(runnerAPI.Usages(), tt.wantUsages))
+			for _, u := range runnerAPI.Usages() {
+				assert.Check(t, cmp.Equal(u.MemoryLimitBytes, uint64(memoryLimit)))
+			}
 
 			for _, check := range tt.extraChecks {
 				check(t)
@@ -476,6 +481,7 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 		sidecar bool
 		listen  bool
 		answer  string
+		early   bool
 
 		want fakerunnerapi.Usage
 	}{
@@ -525,6 +531,14 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 			name: "the primary's usage without a sidecar",
 			want: wantPrimary,
 		},
+		{
+			name:    "the primary's usage early, without asking logging sidecar",
+			sidecar: true,
+			listen:  true,
+			answer:  `{"cpu": [1.5], "memory_bytes": [300], "cpu_count": 2.5, "memory_limit_bytes": 4096, "scope": "pod"}`,
+			early:   true,
+			want:    wantPrimary,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -543,9 +557,13 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 			runnerAPI := fakerunnerapi.New(ctx, []fakerunnerapi.Task{{Token: c.Token}})
 			server := httptest.NewServer(runnerAPI)
 			t.Cleanup(server.Close)
-			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0)
+			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0, 0)
 
-			err := o.uploadUsage(ctx, primary)
+			upload := o.uploadUsage
+			if tt.early {
+				upload = o.uploadEarlyUsage
+			}
+			err := upload(ctx, primary)
 			assert.NilError(t, err)
 			assert.Check(t, cmp.DeepEqual(runnerAPI.Usages(), []fakerunnerapi.Usage{tt.want}))
 		})

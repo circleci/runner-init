@@ -25,6 +25,7 @@ type Orchestrator struct {
 	config       Config
 	runnerClient *runner.Client
 	gracePeriod  time.Duration
+	memoryLimit  uint64
 
 	ready      atomic.Bool
 	entrypoint cmd.Command
@@ -41,7 +42,11 @@ var (
 	podUsageTimeout         = 3 * time.Second
 )
 
-func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod time.Duration) *Orchestrator {
+// NewOrchestrator returns the task's orchestrator. A memoryLimit other than zero caps the
+// memory limit of the task's usage.
+func NewOrchestrator(
+	config Config, runnerClient *runner.Client, gracePeriod time.Duration, memoryLimit uint64,
+) *Orchestrator {
 	if runnerClient == nil {
 		panic("runner API client is unset")
 	}
@@ -50,6 +55,7 @@ func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod tim
 		config:       config,
 		runnerClient: runnerClient,
 		gracePeriod:  gracePeriod,
+		memoryLimit:  memoryLimit,
 		reaper:       cmd.NewReaper(reapTimeout),
 	}
 }
@@ -90,7 +96,13 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 				return nil
 			}
 			return o.uploadUsage(ctx, u)
-		}, usage.WithPeakMemory())
+		}, usage.WithPeakMemory(), usage.WithMemoryLimit(o.memoryLimit), usage.WithEarlyReport(
+			func(ctx context.Context, u usage.Usage) error {
+				if parentCtx.Err() != nil {
+					return nil
+				}
+				return o.uploadEarlyUsage(ctx, u)
+			}))
 		o.usage.Start(ctx)
 	}
 
@@ -156,6 +168,18 @@ func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err erro
 			u = pod
 		}
 	}
+	span.AddField("scope", u.Scope)
+	span.AddField("samples", len(u.CPU))
+
+	return o.runnerClient.Usage(ctx, runner.Usage(u))
+}
+
+// uploadEarlyUsage uploads the primary container's use so far, when the task may soon run
+// out of memory, and leaves the pod's use to the upload when the task ends
+func (o *Orchestrator) uploadEarlyUsage(ctx context.Context, u usage.Usage) (err error) {
+	ctx, span := o11y.StartSpan(ctx, "orchestrator: upload-early-usage")
+	defer o11y.End(span, &err)
+
 	span.AddField("scope", u.Scope)
 	span.AddField("samples", len(u.CPU))
 
