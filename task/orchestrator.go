@@ -25,6 +25,7 @@ type Orchestrator struct {
 	config       Config
 	runnerClient *runner.Client
 	gracePeriod  time.Duration
+	memoryLimit  uint64
 
 	ready      atomic.Bool
 	entrypoint cmd.Command
@@ -41,7 +42,11 @@ var (
 	podUsageTimeout         = 3 * time.Second
 )
 
-func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod time.Duration) *Orchestrator {
+// NewOrchestrator returns the task's orchestrator. A memoryLimit other than zero caps the
+// memory limit of the primary container's usage.
+func NewOrchestrator(
+	config Config, runnerClient *runner.Client, gracePeriod time.Duration, memoryLimit uint64,
+) *Orchestrator {
 	if runnerClient == nil {
 		panic("runner API client is unset")
 	}
@@ -50,6 +55,7 @@ func NewOrchestrator(config Config, runnerClient *runner.Client, gracePeriod tim
 		config:       config,
 		runnerClient: runnerClient,
 		gracePeriod:  gracePeriod,
+		memoryLimit:  memoryLimit,
 		reaper:       cmd.NewReaper(reapTimeout),
 	}
 }
@@ -89,8 +95,14 @@ func (o *Orchestrator) Run(parentCtx context.Context) (err error) {
 			if parentCtx.Err() != nil {
 				return nil
 			}
-			return o.uploadUsage(ctx, u)
-		}, usage.WithPeakMemory())
+			return o.uploadUsage(ctx, "orchestrator: upload-usage", u)
+		}, usage.WithPeakMemory(), usage.WithMemoryLimit(o.memoryLimit), usage.WithEarlyReport(
+			func(ctx context.Context, u usage.Usage) error {
+				if parentCtx.Err() != nil {
+					return nil
+				}
+				return o.uploadUsage(ctx, "orchestrator: upload-early-usage", u)
+			}))
 		o.usage.Start(ctx)
 	}
 
@@ -131,14 +143,14 @@ func (o *Orchestrator) stopUsage(ctx context.Context) {
 	}
 }
 
-// podUsageSocket is where the logging sidecar answers with the whole pod's usage, as
+// podUsageSocket is where logging sidecar answers with the whole pod's usage, as
 // JSON, next to the readiness file
 const podUsageSocket = "usage.sock"
 
-// uploadUsage uploads the whole pod's usage when the logging sidecar has it, and otherwise
-// the primary container's
-func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err error) {
-	ctx, span := o11y.StartSpan(ctx, "orchestrator: upload-usage")
+// uploadUsage uploads the whole pod's usage from logging sidecar, or the primary
+// container's when logging sidecar has none or its answer has fewer samples
+func (o *Orchestrator) uploadUsage(ctx context.Context, name string, u usage.Usage) (err error) {
+	ctx, span := o11y.StartSpan(ctx, name)
 	defer o11y.End(span, &err)
 
 	if len(o.config.ReadinessFilePath) > 0 {
@@ -151,6 +163,8 @@ func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err erro
 			o11y.LogError(ctx, "error getting the pod's resource usage", podErr)
 		case pod.CPUCount == 0:
 			span.AddField("pod_usage", "no_limits")
+		case len(pod.CPU) < len(u.CPU):
+			span.AddField("pod_usage", "behind")
 		default:
 			span.AddField("pod_usage", "used")
 			u = pod
@@ -162,7 +176,7 @@ func (o *Orchestrator) uploadUsage(ctx context.Context, u usage.Usage) (err erro
 	return o.runnerClient.Usage(ctx, runner.Usage(u))
 }
 
-// podUsage asks the logging sidecar for the pod's usage, leaving the rest of the upload's
+// podUsage asks logging sidecar for the pod's usage, leaving the rest of the upload's
 // timeout to the upload
 func podUsage(ctx context.Context, dir string) (u usage.Usage, err error) {
 	ctx, cancel := context.WithTimeout(ctx, podUsageTimeout)

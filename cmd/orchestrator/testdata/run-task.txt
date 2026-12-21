@@ -1,10 +1,14 @@
 Usage: test-app [flags]
 
 Flags:
-  -h, --help    Show context-sensitive help.
+  -h, --help                    Show context-sensitive help.
       --termination-grace-period=10s
-                How long the agent will wait for the task to complete if
-                interrupted ($CIRCLECI_GOAT_TERMINATION_GRACE_PERIOD).
+                                How long the agent will wait for
+                                the task to complete if interrupted
+                                ($CIRCLECI_GOAT_TERMINATION_GRACE_PERIOD).
       --health-check-addr=":7623"
-                Address for the health check API to listen on
-                ($CIRCLECI_GOAT_HEALTH_CHECK_ADDR).
+                                Address for the health check API to listen on
+                                ($CIRCLECI_GOAT_HEALTH_CHECK_ADDR).
+      --memory-limit=UINT-64    The primary container's memory limit
+                                in bytes, to report with its usage
+                                ($CIRCLECI_GOAT_MEMORY_LIMIT).

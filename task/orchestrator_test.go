@@ -322,7 +322,9 @@ func TestOrchestrator(t *testing.T) {
 				AuthToken: c.Token,
 			})
 
-			o := NewOrchestrator(tt.config, r, tt.gracePeriod)
+			// Far below any host's or container's memory, so it's the limit
+			const memoryLimit = 1 << 20
+			o := NewOrchestrator(tt.config, r, tt.gracePeriod, memoryLimit)
 			err := o.Run(ctx)
 
 			if tt.wantError != "" {
@@ -334,6 +336,9 @@ func TestOrchestrator(t *testing.T) {
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskUnclaims(), tt.wantTaskUnclaims))
 			assert.Check(t, cmp.DeepEqual(runnerAPI.TaskEvents(), tt.wantTaskEvents, fakerunnerapi.CmpTaskEvent))
 			assert.Check(t, cmp.Len(runnerAPI.Usages(), tt.wantUsages))
+			for _, u := range runnerAPI.Usages() {
+				assert.Check(t, cmp.Equal(u.MemoryLimitBytes, uint64(memoryLimit)))
+			}
 
 			for _, check := range tt.extraChecks {
 				check(t)
@@ -511,6 +516,13 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 			want:    wantPrimary,
 		},
 		{
+			name:    "the primary's usage from an answer behind it",
+			sidecar: true,
+			listen:  true,
+			answer:  `{"cpu": [], "memory_bytes": [], "cpu_count": 2.5, "memory_limit_bytes": 4096, "scope": "pod"}`,
+			want:    wantPrimary,
+		},
+		{
 			name:    "the primary's usage when the sidecar doesn't answer",
 			sidecar: true,
 			listen:  true,
@@ -543,17 +555,17 @@ func TestOrchestrator_uploadUsage(t *testing.T) {
 			runnerAPI := fakerunnerapi.New(ctx, []fakerunnerapi.Task{{Token: c.Token}})
 			server := httptest.NewServer(runnerAPI)
 			t.Cleanup(server.Close)
-			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0)
+			o := NewOrchestrator(c, runner.NewClient(runner.ClientConfig{BaseURL: server.URL, AuthToken: c.Token}), 0, 0)
 
-			err := o.uploadUsage(ctx, primary)
+			err := o.uploadUsage(ctx, "orchestrator: upload-usage", primary)
 			assert.NilError(t, err)
 			assert.Check(t, cmp.DeepEqual(runnerAPI.Usages(), []fakerunnerapi.Usage{tt.want}))
 		})
 	}
 }
 
-// serveUsage answers the first connection to the socket at path, as the logging sidecar
-// does. Without an answer, it holds the connection open until the test ends.
+// serveUsage answers the first connection to the socket at path with answer. Without an
+// answer, it holds the connection open until the test ends.
 func serveUsage(t *testing.T, path, answer string) {
 	t.Helper()
 	l, err := net.Listen("unix", path)
