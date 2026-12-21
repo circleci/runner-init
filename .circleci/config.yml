@@ -238,7 +238,7 @@ jobs:
           steps:
             - run:
                 name: Verify the manifest signature
-                command: go tool cosign verify --key cosign.pub circleci/runner-init:agent
+                command: go tool -modfile tools/go.mod cosign verify --key cosign.pub circleci/runner-init:agent
       - run:
           name: Clone the server repo
           command: |
