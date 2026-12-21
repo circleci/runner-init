@@ -109,6 +109,6 @@ docker_manifests:
 
 docker_signs:
   - cmd: go
-    args: ["tool", "cosign", "sign", "--key=cosign.key", "${artifact}@${digest}", "--yes"]
+    args: ["tool", "-modfile", "tools/go.mod", "cosign", "sign", "--key=cosign.key", "${artifact}@${digest}", "--yes"]
     artifacts: manifests
     stdin: "{{ .Env.COSIGN_PWD }}"
