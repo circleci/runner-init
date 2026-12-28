@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"fmt"
+	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -19,18 +20,28 @@ import (
 )
 
 func TestRunTask(t *testing.T) {
+	runnerAPI := fakerunnerapi.New(testcontext.Background(), []fakerunnerapi.Task{
+		{
+			Token:      "testtoken",
+			Allocation: "testallocation",
+		},
+	})
+	server := httptest.NewServer(runnerAPI)
+	t.Cleanup(server.Close)
+
 	readinessFilePath := filepath.Join(t.TempDir(), "ready")
 	goodConfig := fmt.Sprintf(`
 	{
 		"cmd": [],
 		"enable_unsafe_retries": false,
+		"enable_usage": true,
 		"token": "testtoken",
 		"readiness_file_path": "%v",
 		"task_agent_path": "%v",
-		"runner_api_base_url": "https://runner.circleci.com",
+		"runner_api_base_url": "%v",
 		"allocation": "testallocation",
 		"max_run_time": 60000000000
-	}`, strings.ReplaceAll(readinessFilePath, `\`, `\\`), strings.ReplaceAll(taskAgentBinary, `\`, `\\`))
+	}`, strings.ReplaceAll(readinessFilePath, `\`, `\\`), strings.ReplaceAll(taskAgentBinary, `\`, `\\`), server.URL)
 
 	t.Run("Good run-task", func(t *testing.T) {
 		r := runner.New(
@@ -46,6 +57,19 @@ func TestRunTask(t *testing.T) {
 			assert.NilError(t, res.Ready("admin", time.Second*20))
 		})
 
+		sidecar, err := net.Listen("unix", filepath.Join(filepath.Dir(readinessFilePath), "usage.sock"))
+		assert.NilError(t, err)
+		t.Cleanup(func() { _ = sidecar.Close() })
+		go func() {
+			conn, err := sidecar.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte(`{"cpu": [1.5], "memory_bytes": [300], "cpu_count": 2,
+				"memory_limit_bytes": 4096, "scope": "pod"}`))
+			_ = conn.Close()
+		}()
+
 		go func() {
 			f, err := os.Create(readinessFilePath) //nolint:gosec
 			defer func() { assert.NilError(t, f.Close()) }()
@@ -60,6 +84,14 @@ func TestRunTask(t *testing.T) {
 				assert.NilError(t, res.Stop())
 				t.Fatal(t, "timeout before process stopped")
 			}
+		})
+
+		t.Run("Uploads the pod's usage", func(t *testing.T) {
+			usages := runnerAPI.Usages()
+			assert.Assert(t, cmp.Len(usages, 1))
+			assert.Check(t, cmp.Equal(usages[0].Scope, "pod"))
+			assert.Check(t, cmp.Equal(usages[0].CPUCount, 2.0))
+			assert.Check(t, usages[0].SkipUsageEvent)
 		})
 	})
 

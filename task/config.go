@@ -17,6 +17,7 @@ type Config struct {
 	TaskID              string   `json:"task_id"`
 	ReadinessFilePath   string   `json:"readiness_file_path"`
 	EnableUnsafeRetries bool     `json:"enable_unsafe_retries"`
+	EnableUsage         bool     `json:"enable_usage"`
 
 	// Task agent configuration
 	Token            secret.String `json:"token"`

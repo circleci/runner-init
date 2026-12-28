@@ -10,6 +10,10 @@ By following these guidelines, we can easily determine which changes should be i
 
 ## Edge
 
+- [#391](https://github.com/circleci/runner-init/pull/391) Upload the task's usage early when it may soon run out of memory, so a task killed for it still has its usage. Like the upload when the task ends, it has the whole pod's usage from logging sidecar, or the primary container's when logging sidecar has none or its answer has fewer samples.
+- [#391](https://github.com/circleci/runner-init/pull/391) Cap the memory limit of the primary container's usage at `CIRCLECI_GOAT_MEMORY_LIMIT`, when it's set.
+- [#386](https://github.com/circleci/runner-init/pull/386) Report the primary container's usage with the scope `container`, rather than `primary`.
+- [#384](https://github.com/circleci/runner-init/pull/384) Upload the task's CPU, memory and network usage, with its limits, when the task ends and `enable_usage` is set.
 - [#383](https://github.com/circleci/runner-init/pull/383) [INTERNAL] Copy the container agent's `usage` package into `internal/usage`. Its `Collector` samples a container's CPU and memory use and limits.
 - [#307](https://github.com/circleci/runner-init/pull/307) [INTERNAL] Fix goroutine in orchestrator that could leak after the task agent returned an error, by returning early instead of also sending a trailing `nil` to the result channel.
 - [#300](https://github.com/circleci/runner-init/pull/300) [INTERNAL] Fix task agent error messages to include stderr content. Changed error handling to use `%v` format verb when generating error messages for task events, ensuring stderr output from failed task agents is properly captured and displayed.

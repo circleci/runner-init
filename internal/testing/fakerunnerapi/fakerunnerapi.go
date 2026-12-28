@@ -22,6 +22,7 @@ type RunnerAPI struct {
 	tasks    []Task
 	events   []TaskEvent
 	unclaims []TaskUnclaim
+	usages   []Usage
 
 	mu sync.RWMutex
 }
@@ -51,6 +52,17 @@ type TaskUnclaim struct {
 	Token string `json:"task_token" binding:"required"`
 }
 
+type Usage struct {
+	CPU              []float64 `json:"cpu"`
+	MemoryBytes      []uint64  `json:"memory_bytes"`
+	NetworkBytesRx   uint64    `json:"network_bytes_rx"`
+	NetworkBytesTx   uint64    `json:"network_bytes_tx"`
+	CPUCount         float64   `json:"cpu_count"`
+	MemoryLimitBytes uint64    `json:"memory_limit_bytes"`
+	Scope            string    `json:"scope"`
+	SkipUsageEvent   bool      `json:"skip_usage_event"`
+}
+
 func New(ctx context.Context, tasks []Task) *RunnerAPI {
 	r := ginrouter.Default(ctx, "fake-runner-api")
 
@@ -66,6 +78,7 @@ func New(ctx context.Context, tasks []Task) *RunnerAPI {
 	r.Use(ra.authHandler)
 	r.POST("/api/v2/task/event/fail", ra.failTaskHandler)
 	r.POST("/api/v3/runner/unclaim", ra.unclaimHandler)
+	r.POST("/api/v2/output/usage", ra.usageHandler)
 
 	return ra
 }
@@ -82,6 +95,26 @@ func (r *RunnerAPI) TaskUnclaims() []TaskUnclaim {
 	defer r.mu.RUnlock()
 
 	return r.unclaims
+}
+
+func (r *RunnerAPI) Usages() []Usage {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	return r.usages
+}
+
+func (r *RunnerAPI) usageHandler(c *gin.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var usage Usage
+	if err := c.BindJSON(&usage); err != nil {
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	r.usages = append(r.usages, usage)
+	c.AbortWithStatus(http.StatusOK)
 }
 
 func (r *RunnerAPI) failTaskHandler(c *gin.Context) {

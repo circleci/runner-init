@@ -51,16 +51,25 @@ func containerSampler(dir string) (sampler, error) {
 		cores := float64(usage-lastUsage) / float64(now.Sub(lastAt).Microseconds())
 		lastUsage, lastAt = usage, now
 
-		memory, err := cgroupValue(dir, "memory.current", "")
+		memory, err := containerMemory(dir)
 		if err != nil {
 			return 0, 0, err
 		}
-		inactive, err := cgroupValue(dir, "memory.stat", "inactive_file")
-		if err != nil {
-			return 0, 0, err
-		}
-		return cores, memory - min(inactive, memory), nil
+		return cores, memory, nil
 	}, nil
+}
+
+// containerMemory returns the cgroup's memory in use, excluding the inactive page cache
+func containerMemory(dir string) (uint64, error) {
+	memory, err := cgroupValue(dir, "memory.current", "")
+	if err != nil {
+		return 0, err
+	}
+	inactive, err := cgroupValue(dir, "memory.stat", "inactive_file")
+	if err != nil {
+		return 0, err
+	}
+	return memory - min(inactive, memory), nil
 }
 
 // containerPeakMemory returns the cgroup's peak memory, from Linux 5.19

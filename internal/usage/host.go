@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/mem"
@@ -51,18 +52,23 @@ func hostSampler(ctx context.Context) (sampler, error) {
 	}, nil
 }
 
-// networkBytes adds up the bytes received and sent on the host's physical network
-// interfaces
-func networkBytes(ctx context.Context) (rx, tx uint64, err error) {
+// networkBytes adds up the bytes received and sent on the network interfaces that count
+func networkBytes(ctx context.Context, onHost bool) (rx, tx uint64, err error) {
 	nics, err := net.IOCountersWithContext(ctx, true)
 	if err != nil {
 		return 0, 0, err
 	}
 	for _, nic := range nics {
-		if networkInterfaces.MatchString(nic.Name) {
+		if countedInterface(nic.Name, onHost) {
 			rx += nic.BytesRecv
 			tx += nic.BytesSent
 		}
 	}
 	return rx, tx, nil
+}
+
+// countedInterface reports whether an interface's bytes count. They're the physical
+// interfaces, and in a container also vEthernet, a Windows container's own adapter.
+func countedInterface(name string, onHost bool) bool {
+	return networkInterfaces.MatchString(name) || !onHost && strings.HasPrefix(name, "vEthernet")
 }
